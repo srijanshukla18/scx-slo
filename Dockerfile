@@ -21,11 +21,14 @@ RUN apt-get update && apt-get install -y \
     zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# Clone scx for headers
+# Fetch scx for headers. Keep this at the same commit as the scx submodule: the
+# headers decide which kernels the scheduler loads on.
 WORKDIR /tmp
-ARG SCX_VERSION=v1.0.8
-RUN git clone --depth=1 --branch ${SCX_VERSION} https://github.com/sched-ext/scx.git || \
-    git clone --depth=1 https://github.com/sched-ext/scx.git
+ARG SCX_COMMIT=596bdddf81c5881328b8e81b82f5e795c0f5331d
+RUN git init -q scx && cd scx && \
+    git remote add origin https://github.com/sched-ext/scx.git && \
+    git fetch --depth=1 origin ${SCX_COMMIT} && \
+    git checkout -q FETCH_HEAD
 
 # Clone and build libbpf (needed for struct_ops skeleton generation)
 RUN git clone --depth=1 https://github.com/libbpf/libbpf.git
@@ -48,19 +51,18 @@ COPY src/ ./src/
 COPY include/ ./include/
 COPY Makefile ./
 
-# Detect target architecture (vmlinux.h from scx provides all kernel types)
-ARG TARGETARCH=amd64
-RUN if [ "$TARGETARCH" = "amd64" ] || [ "$TARGETARCH" = "x86_64" ]; then \
-        export BPF_TARGET_ARCH=x86_64; \
-    elif [ "$TARGETARCH" = "arm64" ] || [ "$TARGETARCH" = "aarch64" ]; then \
-        export BPF_TARGET_ARCH=arm64; \
-    else \
-        export BPF_TARGET_ARCH=x86_64; \
-    fi && \
+# This stage runs on the target platform, so uname gives the target architecture.
+# vmlinux.h from scx provides all kernel types.
+RUN case "$(uname -m)" in \
+        x86_64) BPF_TARGET_ARCH=x86 ;; \
+        aarch64) BPF_TARGET_ARCH=arm64 ;; \
+        *) echo "Unsupported architecture: $(uname -m)"; exit 1 ;; \
+    esac && \
     echo "Building BPF for architecture: $BPF_TARGET_ARCH" && \
     clang -g -O2 -target bpf -mcpu=v3 -D__TARGET_ARCH_${BPF_TARGET_ARCH} \
-        -I/tmp/scx/scheds/include \
+        -Iinclude \
         -I/tmp/scx/scheds/include/arch/${BPF_TARGET_ARCH} \
+        -I/tmp/scx/scheds/include \
         -I/tmp/scx/scheds/include/bpf-compat \
         -I/usr/local/include \
         -c src/scx_slo.bpf.c -o scx_slo.bpf.o
@@ -97,12 +99,13 @@ RUN go build -o k8s-watcher main.go
 # =============================================================================
 # Stage 3: Runtime image
 # =============================================================================
-FROM debian:bookworm-slim AS runtime
+# Must match the builder's distro: the agent and libbpf link against its glibc
+FROM ubuntu:24.04 AS runtime
 
 # Install minimal runtime dependencies
 # Note: We copy libbpf from builder stage instead of using system libbpf
 RUN apt-get update && apt-get install -y --no-install-recommends \
-    libelf1 \
+    libelf1t64 \
     zlib1g \
     ca-certificates \
     && rm -rf /var/lib/apt/lists/*
@@ -112,7 +115,8 @@ COPY --from=builder /usr/local/lib64/libbpf* /usr/local/lib64/
 RUN ldconfig /usr/local/lib64
 
 # Create dedicated user/group for least-privilege runtime
-RUN addgroup --system scx-slo && adduser --system --ingroup scx-slo scx-slo
+RUN groupadd --system scx-slo && \
+    useradd --system --gid scx-slo --no-create-home --shell /usr/sbin/nologin scx-slo
 
 # Copy built artifacts
 COPY --from=builder /build/scx_slo /usr/bin/scx_slo
@@ -143,7 +147,7 @@ EOF
 # Metadata
 LABEL org.opencontainers.image.title="scx-slo"
 LABEL org.opencontainers.image.description="SLO-aware eBPF CPU scheduler"
-LABEL org.opencontainers.image.source="https://github.com/sched-ext/scx-slo"
+LABEL org.opencontainers.image.source="https://github.com/srijanshukla18/scx-slo"
 LABEL org.opencontainers.image.licenses="GPL-2.0"
 
 # Default entrypoint runs the scheduler with verbose mode and config reload

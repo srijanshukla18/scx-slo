@@ -123,6 +123,7 @@ docker pull ghcr.io/srijanshukla18/scx-slo:latest
 docker run -d --name scx-slo \
   --privileged \
   --pid=host \
+  --network=host \
   -v /sys/fs/bpf:/sys/fs/bpf \
   -v /sys/fs/cgroup:/sys/fs/cgroup \
   -v /sys/kernel/sched_ext:/sys/kernel/sched_ext \
@@ -303,15 +304,10 @@ kubectl get nodes
 
 ### Step 3: Deploy scx-slo DaemonSet
 
-First, update the DaemonSet image reference:
-
 ```bash
 # Clone repo (if not already)
 git clone https://github.com/srijanshukla18/scx-slo.git
 cd scx-slo
-
-# Update image in daemonset
-sed -i 's|ghcr.io/yourorg/scx-slo-loader:v0.1.0|ghcr.io/srijanshukla18/scx-slo:latest|g' scx-slo-daemonset.yaml
 
 # Deploy
 kubectl apply -f scx-slo-daemonset.yaml
@@ -337,7 +333,8 @@ kubectl get svc frontend
 ### Step 5: Add SLO Annotations
 
 ```bash
-# Patch frontend deployment with SLO annotations
+# The frontend already has these annotations in demo-workloads.yaml.
+# Patch them to try other values:
 kubectl patch deployment frontend -p '
 {
   "spec": {
@@ -476,8 +473,8 @@ mount | grep bpf
 # Check permissions on /sys/fs/bpf
 ls -la /sys/fs/bpf/
 
-# Look for pinned maps
-ls /sys/fs/bpf/scx_slo/
+# Look for the pinned map
+ls /sys/fs/bpf/slo_map
 ```
 
 ---

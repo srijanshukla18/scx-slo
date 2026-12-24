@@ -14,7 +14,8 @@ spec:
       labels:
         app: frontend
       annotations:
-        slo.latency.p99: "200ms"
+        scx-slo/budget-ms: "20"
+        scx-slo/importance: "95"
     spec:
       containers:
       - name: web

@@ -10,37 +10,10 @@
 #include <string.h>
 #include <errno.h>
 #include "../include/scx_slo.h"
+#include "../src/config_parse.h"
 
 /* Test constants */
-#define MAX_CGROUP_PATH 512
-#define MAX_LINE_LENGTH 256
 #define NSEC_PER_MSEC 1000000ULL
-
-/* Mock slo_config_entry structure (from config.c) */
-struct slo_config_entry {
-	char cgroup_path[MAX_CGROUP_PATH];
-	uint64_t budget_ms;
-	uint32_t importance;
-};
-
-/* Validation function mimicking config.c validate_config_entry */
-static int validate_config_entry(const struct slo_config_entry *entry)
-{
-	if (strlen(entry->cgroup_path) == 0) {
-		return -1;
-	}
-
-	if (entry->budget_ms < MIN_BUDGET_NS / 1000000 ||
-	    entry->budget_ms > MAX_BUDGET_NS / 1000000) {
-		return -1;
-	}
-
-	if (entry->importance < MIN_IMPORTANCE || entry->importance > MAX_IMPORTANCE) {
-		return -1;
-	}
-
-	return 0;
-}
 
 /* Test valid configuration entries */
 static void test_valid_config_entries(void)
@@ -185,18 +158,14 @@ static void test_config_line_parsing(void)
 		struct slo_config_entry entry;
 		memset(&entry, 0, sizeof(entry));
 
-		int parse_result = sscanf(test_lines[i].line, "%511s %llu %u",
-		                          entry.cgroup_path,
-		                          &entry.budget_ms,
-		                          &entry.importance);
-
-		int is_valid = (parse_result == 3) && (validate_config_entry(&entry) == 0);
+		int is_valid = parse_config_line(test_lines[i].line, &entry) == 0 &&
+			       validate_config_entry(&entry) == 0;
 
 		if (test_lines[i].expected_valid) {
 			assert(is_valid);
 			printf("  Accepted: %s\n", test_lines[i].description);
 		} else {
-			/* Either parsing failed or validation failed - both acceptable */
+			assert(!is_valid);
 			printf("  Rejected: %s\n", test_lines[i].description);
 		}
 	}

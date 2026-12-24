@@ -89,7 +89,7 @@ static volatile sig_atomic_t scheduler_attached = 0;
 /* Cleanup timeout in seconds */
 #define CLEANUP_TIMEOUT_SEC 5
 
-/* Statistics - protected by stats_lock for thread safety */
+/* Latest totals read from the BPF stats map - protected by stats_lock */
 static pthread_mutex_t stats_lock = PTHREAD_MUTEX_INITIALIZER;
 static __u64 total_deadline_misses = 0;
 static __u64 total_miss_duration_ns = 0;
@@ -407,7 +407,10 @@ static void stop_health_server(void)
 	}
 }
 
-/* Ring buffer callback for deadline miss events */
+/*
+ * Ring buffer callback for deadline miss events. These are rate limited, so
+ * they are only logged; the totals come from the stats map.
+ */
 static int handle_deadline_event(void *ctx, void *data, size_t data_sz)
 {
 	(void)ctx;
@@ -417,11 +420,6 @@ static int handle_deadline_event(void *ctx, void *data, size_t data_sz)
 		log_msg(LOG_ERROR, "Invalid event size: %zu", data_sz);
 		return 0;
 	}
-
-	pthread_mutex_lock(&stats_lock);
-	total_deadline_misses++;
-	total_miss_duration_ns += event->deadline_miss_ns;
-	pthread_mutex_unlock(&stats_lock);
 
 	if (verbose) {
 		log_msg(LOG_DEBUG, "DEADLINE MISS: cgroup=%llu miss=%.2fms timestamp=%llu",
@@ -437,26 +435,28 @@ static void read_stats(struct scx_slo_bpf *skel, __u64 *stats)
 {
 	int nr_cpus = libbpf_num_possible_cpus();
 	assert(nr_cpus > 0);
-	__u64 cnts[2][nr_cpus];
+	__u64 cnts[nr_cpus];
 	__u32 idx;
 
-	memset(stats, 0, sizeof(stats[0]) * 2);
+	memset(stats, 0, sizeof(stats[0]) * SLO_NR_STATS);
 
-	for (idx = 0; idx < 2; idx++) {
+	for (idx = 0; idx < SLO_NR_STATS; idx++) {
 		int ret, cpu;
 
 		ret = bpf_map_lookup_elem(bpf_map__fd(skel->maps.stats),
-					  &idx, cnts[idx]);
+					  &idx, cnts);
 		if (ret < 0)
 			continue;
 		for (cpu = 0; cpu < nr_cpus; cpu++)
-			stats[idx] += cnts[idx][cpu];
+			stats[idx] += cnts[cpu];
 	}
 
 	/* Update shared stats for metrics endpoint */
 	pthread_mutex_lock(&stats_lock);
-	last_local_dispatches = stats[0];
-	last_global_dispatches = stats[1];
+	last_local_dispatches = stats[SLO_STAT_LOCAL];
+	last_global_dispatches = stats[SLO_STAT_GLOBAL];
+	total_deadline_misses = stats[SLO_STAT_DEADLINE_MISSES];
+	total_miss_duration_ns = stats[SLO_STAT_MISS_DURATION_NS];
 	pthread_mutex_unlock(&stats_lock);
 }
 
@@ -535,12 +535,10 @@ restart:
 	SCX_OPS_LOAD(skel, slo_ops, scx_slo_bpf, uei);
 	log_msg(LOG_INFO, "BPF skeleton loaded successfully");
 
-	/* Pin all maps so other components (watcher) can access slo_map */
-	err = bpf_object__pin_maps(skel->obj, "/sys/fs/bpf");
-	if (err && err != -EEXIST) {
-		log_msg(LOG_ERROR, "Failed to pin BPF maps: %d", err);
-		goto cleanup;
-	}
+	/*
+	 * slo_map is declared LIBBPF_PIN_BY_NAME, so loading pinned it (or
+	 * reused the existing pin) at /sys/fs/bpf/slo_map for the watcher.
+	 */
 
 	link = SCX_OPS_ATTACH(skel, slo_ops, scx_slo_bpf);
 	if (!link) {
@@ -580,7 +578,7 @@ restart:
 	log_msg(LOG_INFO, "SLO scheduler started, press Ctrl-C to exit");
 
 	while (!exit_req && !UEI_EXITED(skel, uei)) {
-		__u64 stats[2];
+		__u64 stats[SLO_NR_STATS];
 
 		/* Poll ring buffer for deadline events */
 		err = ring_buffer__poll(rb, 100);  /* 100ms timeout */
@@ -592,24 +590,22 @@ restart:
 		read_stats(skel, stats);
 
 		/* Log stats at INFO level */
-		pthread_mutex_lock(&stats_lock);
-		__u64 misses = total_deadline_misses;
-		__u64 miss_duration = total_miss_duration_ns;
-		pthread_mutex_unlock(&stats_lock);
+		__u64 misses = stats[SLO_STAT_DEADLINE_MISSES];
+		__u64 miss_duration = stats[SLO_STAT_MISS_DURATION_NS];
 
 		if (json_logging) {
 			printf("{\"timestamp\":\"%ld\",\"type\":\"stats\","
 			       "\"local\":%llu,\"global\":%llu,"
 			       "\"deadline_misses\":%llu,\"avg_miss_ms\":%.2f}\n",
 			       time(NULL),
-			       (unsigned long long)stats[0],
-			       (unsigned long long)stats[1],
+			       (unsigned long long)stats[SLO_STAT_LOCAL],
+			       (unsigned long long)stats[SLO_STAT_GLOBAL],
 			       (unsigned long long)misses,
 			       misses > 0 ? ns_to_ms(miss_duration / misses) : 0.0);
 		} else {
 			log_msg(LOG_INFO, "local=%llu global=%llu deadline_misses=%llu avg_miss=%.2fms",
-				(unsigned long long)stats[0],
-				(unsigned long long)stats[1],
+				(unsigned long long)stats[SLO_STAT_LOCAL],
+				(unsigned long long)stats[SLO_STAT_GLOBAL],
 				(unsigned long long)misses,
 				misses > 0 ? ns_to_ms(miss_duration / misses) : 0.0);
 		}
@@ -633,6 +629,9 @@ cleanup:
 	}
 
 	if (link) {
+		__u64 stats[SLO_NR_STATS];
+
+		read_stats(skel, stats);  /* Capture totals for the final report */
 		log_msg(LOG_DEBUG, "Detaching BPF program");
 		bpf_link__destroy(link);
 		link = NULL;

@@ -3,88 +3,45 @@
  * SLO-aware scheduler (scx-slo)
  *
  * This scheduler enforces service-level latency budgets at the kernel level.
- * It uses deadline-based scheduling where tasks are prioritized based on their
- * virtual deadlines computed from SLO budgets.
+ * All tasks share one queue ordered by virtual deadline, which is computed
+ * from the SLO budget and importance of the task's cgroup.
  *
  * Features:
- * - Per-cgroup SLO configuration (latency budget in nanoseconds)
- * - Virtual deadline scheduling (deadline = last_runtime + budget)
+ * - Per-cgroup SLO configuration, inherited by descendant cgroups
+ * - Earliest-deadline-first ordering, with wakeup preemption for tasks that
+ *   have an SLO
  * - Deadline miss detection and reporting
- * - Graceful fallback for tasks without SLO configuration
+ * - Default budget for tasks without SLO configuration
  *
  * Based on scx_simple scheduler framework.
  */
 #include <scx/common.bpf.h>
 /* Note: struct cgroup and other kernel types come from vmlinux.h,
  * which is included by scx/common.bpf.h */
+#include "scx_slo.h"
+#include "scx_slo_logic.h"
 
 char _license[] SEC("license") = "GPL";
-
-/* ============================================================================
- * Constants - MUST be defined before maps that reference them
- * ============================================================================ */
-
-/* Maximum value for u64 - used for overflow protection */
-#ifndef U64_MAX
-#define U64_MAX ((u64)~0ULL)
-#endif
-
-/* Time constants (if not provided by vmlinux.h) */
-#ifndef NSEC_PER_MSEC
-#define NSEC_PER_MSEC 1000000ULL
-#endif
-#ifndef NSEC_PER_SEC
-#define NSEC_PER_SEC 1000000000ULL
-#endif
 
 /* Map sizing constants */
 #define MAX_CGROUPS 10000
 #define MAX_TASKS 100000
+#define SLO_MAX_CPUS 1024
 #define RINGBUF_SIZE (1 << 20)   /* 1MB */
-#define STATS_MAP_ENTRIES 2      /* [local, global] */
 #define RATE_LIMIT_MAP_ENTRIES 2 /* [event_count, window_start] */
 
-/* Scheduling constants and DSQ definitions */
 #define SHARED_DSQ 0
-#define LOCAL_DSQ_ID 1
 
-/* SLO budget constants with validation bounds */
-#define DEFAULT_BUDGET_NS (100 * NSEC_PER_MSEC) /* 100ms default */
-#define MIN_BUDGET_NS (1 * NSEC_PER_MSEC)       /* 1ms minimum */
-#define MAX_BUDGET_NS (10 * NSEC_PER_SEC)       /* 10s maximum */
+/* Deepest cgroup level searched for an SLO. A container is usually level 4. */
+#define MAX_CGROUP_DEPTH 16
 
-/* Importance value bounds */
-#define MIN_IMPORTANCE 1
-#define MAX_IMPORTANCE 100
+/* Bounds the preemption scan, which runs in the wakeup path */
+#define PREEMPT_SCAN_CPUS 32
 
-/* Rate limiting for ring buffer events */
-#define MAX_EVENTS_PER_SEC 1000
-#define RATE_LIMIT_WINDOW_NS (1 * NSEC_PER_SEC)
+/* Only preempt when it brings the deadline forward by at least this much */
+#define PREEMPT_MARGIN_NS (1 * 1000000ULL)
 
-/* Security constants */
-#define SLO_MAP_UPDATE_CAP_SYS_ADMIN 1
-#define SLO_MAP_UPDATE_CAP_BPF 2
-
-/* ============================================================================
- * Data Structures
- * ============================================================================ */
-
-/* SLO configuration per cgroup */
-struct slo_cfg {
-  u64 budget_ns;  /* Latency budget in nanoseconds */
-  u32 importance; /* Relative importance (1-100) */
-  u32 flags;      /* Configuration flags */
-};
-
-/* Per-task scheduling context - replaces dsq_vtime abuse */
-struct slo_task_ctx {
-  u64 deadline;   /* When this task must complete by */
-  u64 start_time; /* When task started running (for miss detection) */
-  u64 budget_ns;  /* Task's allocated budget */
-  u32 valid;      /* Whether this context is initialized */
-};
-
-/* Map: cgroup_id -> SLO configuration */
+/* Map: cgroup_id -> SLO configuration. Pinned: the K8s watcher writes to it. */
 struct {
   __uint(type, BPF_MAP_TYPE_HASH);
   __uint(key_size, sizeof(u64));
@@ -99,8 +56,15 @@ struct {
   __uint(key_size, sizeof(u32));
   __uint(value_size, sizeof(struct slo_task_ctx));
   __uint(max_entries, MAX_TASKS);
-  __uint(pinning, LIBBPF_PIN_BY_NAME);
 } task_ctx_map SEC(".maps");
+
+/* Map: CPU -> what it is running. Read from other CPUs, so not per-CPU. */
+struct {
+  __uint(type, BPF_MAP_TYPE_ARRAY);
+  __uint(key_size, sizeof(u32));
+  __uint(value_size, sizeof(struct slo_cpu_state));
+  __uint(max_entries, SLO_MAX_CPUS);
+} cpu_state_map SEC(".maps");
 
 /* Rate limiting state for ring buffer events */
 struct {
@@ -116,62 +80,24 @@ struct {
   __uint(max_entries, RINGBUF_SIZE);
 } deadline_events SEC(".maps");
 
-struct deadline_event {
-  u64 cgroup_id;
-  u64 deadline_miss_ns;
-  u64 timestamp;
-};
-
 UEI_DEFINE(uei);
 
-/* Stats map for local/global counters */
+/* Counters, indexed by enum slo_stat */
 struct {
   __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
   __uint(key_size, sizeof(u32));
   __uint(value_size, sizeof(u64));
-  __uint(max_entries, STATS_MAP_ENTRIES);
+  __uint(max_entries, SLO_NR_STATS);
 } stats SEC(".maps");
 
-static void stat_inc(u32 idx) {
+static __always_inline void stat_add(u32 idx, u64 val) {
   u64 *cnt_p = bpf_map_lookup_elem(&stats, &idx);
   if (cnt_p)
-    (*cnt_p)++;
-}
-
-/* Validate SLO configuration to prevent DoS attacks */
-static inline int validate_slo_cfg(struct slo_cfg *cfg) {
-  if (!cfg)
-    return -1;
-
-  /* Validate budget bounds - prevent 0 (infinite priority) and UINT64_MAX
-   * (overflow) */
-  if (cfg->budget_ns == 0 || cfg->budget_ns < MIN_BUDGET_NS ||
-      cfg->budget_ns > MAX_BUDGET_NS)
-    return -1;
-
-  /* Validate importance bounds */
-  if (cfg->importance < MIN_IMPORTANCE || cfg->importance > MAX_IMPORTANCE)
-    return -1;
-
-  return 0;
-}
-
-/* Validate and get safe budget value */
-static inline u64 get_safe_budget(u64 cgroup_id) {
-  struct slo_cfg *cfg = bpf_map_lookup_elem(&slo_map, &cgroup_id);
-  if (!cfg)
-    return DEFAULT_BUDGET_NS;
-
-  /* Use validation function to check for attacks */
-  if (validate_slo_cfg(cfg) != 0)
-    return DEFAULT_BUDGET_NS;
-
-  return cfg->budget_ns;
+    *cnt_p += val;
 }
 
 /* Rate limit ring buffer events to prevent spam attacks */
-static inline bool is_rate_limited(void) {
-  u64 now = bpf_ktime_get_ns();
+static __always_inline bool is_rate_limited(u64 now) {
   u32 count_idx = 0, window_idx = 1;
 
   u64 *event_count = bpf_map_lookup_elem(&rate_limit_state, &count_idx);
@@ -180,35 +106,114 @@ static inline bool is_rate_limited(void) {
   if (!event_count || !window_start)
     return true; /* Fail closed on map errors */
 
-  /* Reset window if needed */
-  if (now - *window_start > RATE_LIMIT_WINDOW_NS) {
-    *window_start = now;
-    *event_count = 0;
-  }
-
-  /* Check if we're over the limit */
-  if (*event_count >= MAX_EVENTS_PER_SEC)
-    return true;
-
-  /* Increment counter */
-  (*event_count)++;
-  return false;
+  return slo_rate_limited(event_count, window_start, now);
 }
 
 /* Get or create task context */
-static struct slo_task_ctx *get_task_ctx(u32 pid) {
+static __always_inline struct slo_task_ctx *get_task_ctx(u32 pid) {
   struct slo_task_ctx *ctx = bpf_map_lookup_elem(&task_ctx_map, &pid);
   if (ctx)
     return ctx;
 
-  /* Create new context */
-  struct slo_task_ctx new_ctx = {
-      .deadline = 0, .start_time = 0, .budget_ns = 0, .valid = 0};
+  struct slo_task_ctx new_ctx = {};
 
   if (bpf_map_update_elem(&task_ctx_map, &pid, &new_ctx, BPF_ANY) == 0)
     return bpf_map_lookup_elem(&task_ctx_map, &pid);
 
   return NULL;
+}
+
+/*
+ * Find the SLO that applies to a cgroup: its own, or that of the nearest
+ * ancestor that has a valid one. SLOs are set on pod cgroups while tasks run
+ * in the container cgroups below them.
+ *
+ * Leaves the outputs untouched and returns false if there is none.
+ */
+static __always_inline bool find_slo(struct cgroup *cgrp, u64 *budget_ns,
+                                     u32 *importance) {
+  int level = cgrp->level;
+  bool found = false;
+  int i;
+
+  bpf_for(i, 0, MAX_CGROUP_DEPTH) {
+    struct cgroup *ancestor;
+    struct slo_cfg *cfg;
+    u64 id;
+
+    if (i > level)
+      break;
+
+    ancestor = bpf_cgroup_ancestor(cgrp, level - i);
+    if (!ancestor)
+      break;
+    id = ancestor->kn->id;
+    bpf_cgroup_release(ancestor);
+
+    cfg = bpf_map_lookup_elem(&slo_map, &id);
+    if (!cfg || slo_validate_cfg(cfg) != 0)
+      continue;
+
+    *budget_ns = cfg->budget_ns;
+    *importance = cfg->importance;
+    found = true;
+    break;
+  }
+
+  return found;
+}
+
+/*
+ * Kick the CPU running the task with the latest deadline, if that is later
+ * than @deadline. The kicked CPU then takes the head of the shared queue.
+ * Without this a waking task could wait a full slice for a CPU.
+ */
+static __always_inline void try_preempt(struct task_struct *p, u64 deadline,
+                                        u64 now) {
+  u64 latest = slo_deadline(deadline, PREEMPT_MARGIN_NS);
+  u32 nr_cpus = scx_bpf_nr_cpu_ids();
+  u32 task_cpu = scx_bpf_task_cpu(p);
+  struct slo_cpu_state *cs;
+  s32 victim = -1;
+  u32 key;
+  int i;
+
+  /* An idle CPU was picked and will take the task without help. */
+  cs = bpf_map_lookup_elem(&cpu_state_map, &task_cpu);
+  if (!cs || !READ_ONCE(cs->running_deadline))
+    return;
+
+  bpf_for(i, 0, PREEMPT_SCAN_CPUS) {
+    u32 cpu = task_cpu + i;
+    u64 running;
+
+    if (i >= nr_cpus)
+      break;
+    if (cpu >= nr_cpus)
+      cpu -= nr_cpus;
+
+    cs = bpf_map_lookup_elem(&cpu_state_map, &cpu);
+    if (!cs || !READ_ONCE(cs->running_deadline) || READ_ONCE(cs->preempted))
+      continue;
+
+    running = slo_running_deadline(cs, now, SCX_SLICE_DFL);
+    if (running <= latest || !bpf_cpumask_test_cpu(cpu, p->cpus_ptr))
+      continue;
+
+    latest = running;
+    victim = cpu;
+  }
+
+  if (victim < 0)
+    return;
+
+  key = victim;
+  cs = bpf_map_lookup_elem(&cpu_state_map, &key);
+  if (!cs)
+    return;
+
+  WRITE_ONCE(cs->preempted, 1);
+  scx_bpf_kick_cpu(victim, SCX_KICK_PREEMPT);
 }
 
 s32 BPF_STRUCT_OPS(simple_select_cpu, struct task_struct *p, s32 prev_cpu,
@@ -222,100 +227,121 @@ s32 BPF_STRUCT_OPS(simple_select_cpu, struct task_struct *p, s32 prev_cpu,
 }
 
 void BPF_STRUCT_OPS(simple_enqueue, struct task_struct *p, u64 enq_flags) {
-  stat_inc(1); /* count global queueing */
-
-  u32 pid = p->pid;
-  u64 cg_id = 0;
-  struct cgroup *cgrp = scx_bpf_task_cgroup(p);
-  if (cgrp) {
-    if (cgrp->kn)
-      cg_id = cgrp->kn->id;
-    bpf_cgroup_release(cgrp);
-  } else {
-    cg_id = bpf_get_current_cgroup_id();
-  }
   u64 now = bpf_ktime_get_ns();
+  u64 budget_ns = DEFAULT_BUDGET_NS;
+  u32 importance = DEFAULT_IMPORTANCE;
+  bool wakeup = enq_flags & SCX_ENQ_WAKEUP;
+  bool has_slo = false;
+  u64 cg_id = 0;
+  u64 effective_budget, deadline;
+  struct slo_task_ctx *task_ctx;
+  struct cgroup *cgrp;
 
-  /* Get validated budget for this cgroup */
-  u64 budget_ns = get_safe_budget(cg_id);
+  stat_add(SLO_STAT_GLOBAL, 1);
 
-  /* Get or create task context */
-  struct slo_task_ctx *task_ctx = get_task_ctx(pid);
-  if (!task_ctx) {
-    /* Fallback: use default scheduling without context */
-    scx_bpf_dispatch(p, SHARED_DSQ, SCX_SLICE_DFL, enq_flags);
+  task_ctx = get_task_ctx(p->pid);
+  if (task_ctx && task_ctx->valid && task_ctx->keep_deadline && !wakeup) {
+    task_ctx->keep_deadline = 0;
+    scx_bpf_dsq_insert_vtime(p, SHARED_DSQ, SCX_SLICE_DFL, task_ctx->deadline,
+                             enq_flags);
     return;
   }
 
-  /*
-   * Calculate deadline with weighted importance and overflow protection.
-   * Higher importance (1-100) results in a shorter virtual budget,
-   * giving the task an earlier deadline in the EDF queue.
-   *
-   * Formula: effective_budget = budget_ns * (101 - importance) / 100
-   */
-  struct slo_cfg *cfg = bpf_map_lookup_elem(&slo_map, &cg_id);
-  u32 importance = cfg ? cfg->importance : 50;
-  if (importance < 1)
-    importance = 1;
-  if (importance > 100)
-    importance = 100;
-
-  u64 scaling_factor = 101 - importance;
-  u64 effective_budget = (budget_ns * scaling_factor) / 100;
-
-  u64 deadline;
-  if (effective_budget > U64_MAX - now) {
-    /* Overflow would occur, saturate at maximum */
-    deadline = U64_MAX;
-  } else {
-    deadline = now + effective_budget;
+  cgrp = scx_bpf_task_cgroup(p);
+  if (cgrp) {
+    cg_id = cgrp->kn->id;
+    has_slo = find_slo(cgrp, &budget_ns, &importance);
+    bpf_cgroup_release(cgrp);
   }
 
-  /* Store context properly instead of abusing dsq_vtime */
-  task_ctx->deadline = deadline;
-  task_ctx->budget_ns = budget_ns;
-  task_ctx->start_time = 0; /* Will be set when task starts running */
-  task_ctx->valid = 1;
+  effective_budget = slo_effective_budget(budget_ns, importance);
+  deadline = slo_deadline(now, effective_budget);
 
-  /* Insert task with deadline as vtime for earliest-deadline-first */
-  scx_bpf_dispatch_vtime(p, SHARED_DSQ, SCX_SLICE_DFL, deadline, enq_flags);
+  if (task_ctx) {
+    task_ctx->deadline = deadline;
+    task_ctx->slo_deadline = slo_deadline(now, budget_ns);
+    task_ctx->start_time = 0; /* Set when the task starts running */
+    task_ctx->budget_ns = budget_ns;
+    task_ctx->effective_budget = effective_budget;
+    task_ctx->cgroup_id = cg_id;
+    task_ctx->missed = 0;
+    task_ctx->keep_deadline = 0;
+    task_ctx->valid = 1;
+  }
+
+  /*
+   * Always insert by vtime, even without a context: a DSQ can't mix FIFO and
+   * vtime-ordered tasks, and the kernel ejects a scheduler that tries.
+   */
+  scx_bpf_dsq_insert_vtime(p, SHARED_DSQ, SCX_SLICE_DFL, deadline, enq_flags);
+
+  /* Wakeups only, so CPU-bound tasks can't preempt at every slice end. */
+  if (has_slo && wakeup)
+    try_preempt(p, deadline, now);
 }
 
 void BPF_STRUCT_OPS(simple_dispatch, s32 cpu, struct task_struct *prev) {
-  scx_bpf_consume(SHARED_DSQ);
+  scx_bpf_dsq_move_to_local(SHARED_DSQ);
 }
 
 void BPF_STRUCT_OPS(simple_running, struct task_struct *p) {
   u32 pid = p->pid;
-  struct slo_task_ctx *task_ctx = get_task_ctx(pid);
+  u32 cpu = scx_bpf_task_cpu(p);
+  u64 now = bpf_ktime_get_ns();
+  struct slo_task_ctx *task_ctx = bpf_map_lookup_elem(&task_ctx_map, &pid);
+  struct slo_cpu_state *cs = bpf_map_lookup_elem(&cpu_state_map, &cpu);
 
-  if (task_ctx && task_ctx->valid) {
-    /* Record when task actually started running */
-    task_ctx->start_time = bpf_ktime_get_ns();
+  if (cs) {
+    WRITE_ONCE(cs->running_deadline, 0);
+    WRITE_ONCE(cs->preempted, 0);
+  }
+
+  if (!task_ctx || !task_ctx->valid)
+    return;
+
+  task_ctx->start_time = now;
+
+  if (cs) {
+    WRITE_ONCE(cs->running_since, now);
+    WRITE_ONCE(cs->running_budget, task_ctx->effective_budget);
+    WRITE_ONCE(cs->running_deadline, task_ctx->deadline);
   }
 }
 
 void BPF_STRUCT_OPS(simple_stopping, struct task_struct *p, bool runnable) {
   u32 pid = p->pid;
+  u32 cpu = scx_bpf_task_cpu(p);
   u64 now = bpf_ktime_get_ns();
   struct slo_task_ctx *task_ctx = bpf_map_lookup_elem(&task_ctx_map, &pid);
+  struct slo_cpu_state *cs = bpf_map_lookup_elem(&cpu_state_map, &cpu);
+  bool preempted = false;
+
+  if (cs) {
+    preempted = READ_ONCE(cs->preempted);
+    WRITE_ONCE(cs->running_deadline, 0);
+    WRITE_ONCE(cs->preempted, 0);
+  }
 
   if (!task_ctx || !task_ctx->valid)
     return;
 
-  /* CORRECT deadline miss detection: check if current time > original deadline
+  /*
+   * A miss is judged against the configured budget, not the importance-scaled
+   * deadline used for ordering, and counted once per enqueue. The counters are
+   * exact; only the ring buffer events are rate limited.
    */
-  if (now > task_ctx->deadline) {
-    u64 cg_id = bpf_get_current_cgroup_id();
-    u64 miss_duration = now - task_ctx->deadline;
+  if (!task_ctx->missed && slo_deadline_missed(now, task_ctx->slo_deadline)) {
+    u64 miss_duration = now - task_ctx->slo_deadline;
 
-    /* Report deadline miss with rate limiting to prevent spam */
-    if (!is_rate_limited()) {
+    task_ctx->missed = 1;
+    stat_add(SLO_STAT_DEADLINE_MISSES, 1);
+    stat_add(SLO_STAT_MISS_DURATION_NS, miss_duration);
+
+    if (!is_rate_limited(now)) {
       struct deadline_event *event;
       event = bpf_ringbuf_reserve(&deadline_events, sizeof(*event), 0);
       if (event) {
-        event->cgroup_id = cg_id;
+        event->cgroup_id = task_ctx->cgroup_id;
         event->deadline_miss_ns = miss_duration;
         event->timestamp = now;
         bpf_ringbuf_submit(event, 0);
@@ -323,10 +349,12 @@ void BPF_STRUCT_OPS(simple_stopping, struct task_struct *p, bool runnable) {
     }
   }
 
+  task_ctx->keep_deadline = slo_keep_deadline(
+      runnable, preempted, now - task_ctx->start_time, SCX_SLICE_DFL);
+
   /* Clean up task context when task stops */
-  if (!runnable) {
+  if (!runnable)
     bpf_map_delete_elem(&task_ctx_map, &pid);
-  }
 }
 
 void BPF_STRUCT_OPS(simple_enable, struct task_struct *p) {

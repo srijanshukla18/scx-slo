@@ -3,18 +3,25 @@ package main
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"log"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
+	"time"
 
 	"github.com/cilium/ebpf"
 	"golang.org/x/sys/unix"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 )
@@ -23,6 +30,23 @@ const (
 	AnnotationBudget     = "scx-slo/budget-ms"
 	AnnotationImportance = "scx-slo/importance"
 	PinnedMapPath        = "/sys/fs/bpf/slo_map"
+	CgroupRoot           = "/sys/fs/cgroup"
+
+	// Defaults and bounds, matching include/scx_slo.h
+	defaultBudgetMs   = 100
+	minBudgetMs       = 1
+	maxBudgetMs       = 10_000
+	defaultImportance = 50
+	minImportance     = 1
+	maxImportance     = 100
+
+	// flagWatcher is SLO_FLAG_WATCHER. It marks the entries this process owns,
+	// so stale ones can be pruned without touching the agent's config entries.
+	flagWatcher = 1 << 0
+
+	// Each watch ends after relistInterval and is followed by a full resync.
+	relistInterval = 5 * time.Minute
+	retryDelay     = 5 * time.Second
 )
 
 // Simplified slo_cfg struct to match BPF side
@@ -32,14 +56,30 @@ type sloCfg struct {
 	Flags      uint32
 }
 
+type appliedSLO struct {
+	cgID uint64
+	cfg  sloCfg
+}
+
+type watcher struct {
+	client   kubernetes.Interface
+	slos     *ebpf.Map
+	selector string
+
+	// applied remembers what was written for each pod. By the time a pod's
+	// deletion is seen its cgroup is gone and can't be resolved again.
+	applied map[types.UID]appliedSLO
+}
+
 func main() {
-	ctx := context.Background()
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
 	nodeName := os.Getenv("NODE_NAME")
 	if nodeName == "" {
 		log.Fatal("NODE_NAME environment variable not set")
 	}
 
-	// 1. Connect to Kubernetes API
 	config, err := rest.InClusterConfig()
 	if err != nil {
 		log.Fatalf("Failed to get in-cluster config: %v", err)
@@ -49,85 +89,158 @@ func main() {
 		log.Fatalf("Failed to create clientset: %v", err)
 	}
 
-	// 2. Open the pinned BPF map
-	// Note: We use the cilium/ebpf library for easy map interaction
-	m, err := ebpf.LoadPinnedMap(PinnedMapPath, nil)
-	if err != nil {
-		log.Fatalf("Failed to load pinned map at %s: %v", PinnedMapPath, err)
+	m := openPinnedMap(ctx)
+	if m == nil {
+		return
 	}
 	defer m.Close()
 
-	log.Printf("Starting K8s watcher for node %s", nodeName)
-
-	// 3. Watch pods on this node
-	selector := fields.OneTermEqualSelector("spec.nodeName", nodeName).String()
-
-	// 3a. Reconcile existing pods to avoid missing state after restart
-	podList, err := clientset.CoreV1().Pods("").List(ctx, metav1.ListOptions{
-		FieldSelector: selector,
-	})
-	if err != nil {
-		log.Fatalf("Failed to list pods: %v", err)
+	w := &watcher{
+		client:   clientset,
+		slos:     m,
+		selector: fields.OneTermEqualSelector("spec.nodeName", nodeName).String(),
+		applied:  make(map[types.UID]appliedSLO),
 	}
-	for _, pod := range podList.Items {
-		if err := reconcilePod(&pod, m); err != nil {
-			log.Printf("Reconcile failed for pod %s/%s: %v", pod.Namespace, pod.Name, err)
+
+	log.Printf("Starting K8s watcher for node %s", nodeName)
+	for ctx.Err() == nil {
+		if err := w.syncAndWatch(ctx); err != nil && ctx.Err() == nil {
+			log.Printf("Watch failed, retrying in %s: %v", retryDelay, err)
+			sleep(ctx, retryDelay)
 		}
 	}
+}
 
-	// 3b. Watch for changes
-	watch, err := clientset.CoreV1().Pods("").Watch(ctx, metav1.ListOptions{
-		FieldSelector: selector,
+// openPinnedMap waits for the scheduler container to pin the map. It returns
+// nil if ctx ends first.
+func openPinnedMap(ctx context.Context) *ebpf.Map {
+	for ctx.Err() == nil {
+		m, err := ebpf.LoadPinnedMap(PinnedMapPath, nil)
+		if err == nil {
+			return m
+		}
+		log.Printf("Waiting for pinned map %s: %v", PinnedMapPath, err)
+		sleep(ctx, retryDelay)
+	}
+	return nil
+}
+
+func sleep(ctx context.Context, d time.Duration) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(d):
+	}
+}
+
+// syncAndWatch lists the node's pods, brings the map in line with them, then
+// follows changes from that point. It returns nil when the watch simply ends.
+func (w *watcher) syncAndWatch(ctx context.Context) error {
+	pods, err := w.client.CoreV1().Pods("").List(ctx, metav1.ListOptions{
+		FieldSelector: w.selector,
 	})
 	if err != nil {
-		log.Fatalf("Failed to watch pods: %v", err)
+		return fmt.Errorf("list pods: %w", err)
 	}
+	w.sync(pods.Items)
 
-	for event := range watch.ResultChan() {
+	timeout := int64(relistInterval.Seconds())
+	stream, err := w.client.CoreV1().Pods("").Watch(ctx, metav1.ListOptions{
+		FieldSelector:   w.selector,
+		ResourceVersion: pods.ResourceVersion,
+		TimeoutSeconds:  &timeout,
+	})
+	if err != nil {
+		return fmt.Errorf("watch pods: %w", err)
+	}
+	defer stream.Stop()
+
+	for event := range stream.ResultChan() {
+		if event.Type == watch.Error {
+			return fmt.Errorf("watch pods: %w", apierrors.FromObject(event.Object))
+		}
 		pod, ok := event.Object.(*corev1.Pod)
 		if !ok {
 			continue
 		}
 
 		switch event.Type {
-		case "ADDED", "MODIFIED":
-			if err := reconcilePod(pod, m); err != nil {
-				log.Printf("Reconcile failed for pod %s/%s: %v", pod.Namespace, pod.Name, err)
-			}
-		case "DELETED":
-			if err := removePodSLO(pod, m); err != nil {
+		case watch.Added, watch.Modified:
+			w.reconcileAndLog(pod)
+		case watch.Deleted:
+			if err := w.remove(pod.UID); err != nil {
 				log.Printf("Cleanup failed for pod %s/%s: %v", pod.Namespace, pod.Name, err)
 			}
-		default:
-			// ignore bookmarks / errors here
 		}
+	}
+	return nil
+}
+
+// sync applies every pod and drops entries for pods that no longer exist,
+// including those left in the pinned map by an earlier run of this process.
+func (w *watcher) sync(pods []corev1.Pod) {
+	live := make(map[types.UID]bool, len(pods))
+	for i := range pods {
+		live[pods[i].UID] = true
+		w.reconcileAndLog(&pods[i])
+	}
+
+	for uid := range w.applied {
+		if live[uid] {
+			continue
+		}
+		if err := w.remove(uid); err != nil {
+			log.Printf("Cleanup failed for pod UID %s: %v", uid, err)
+		}
+	}
+
+	if err := w.pruneStale(); err != nil {
+		log.Printf("Pruning stale SLO entries failed: %v", err)
 	}
 }
 
-func reconcilePod(pod *corev1.Pod, m *ebpf.Map) error {
-	budgetStr, hasBudget := pod.Annotations[AnnotationBudget]
-	importStr, hasImportance := pod.Annotations[AnnotationImportance]
-
-	if !hasBudget && !hasImportance {
-		// Remove any stale entry for this pod
-		return removePodSLO(pod, m)
+func (w *watcher) pruneStale() error {
+	owned := make(map[uint64]bool, len(w.applied))
+	for _, a := range w.applied {
+		owned[a.cgID] = true
 	}
 
-	// Parse SLO values
-	budgetMs, err := strconv.ParseUint(budgetStr, 10, 64)
-	if err != nil && hasBudget {
-		return fmt.Errorf("invalid budget annotation %q: %w", budgetStr, err)
+	var (
+		cgID  uint64
+		cfg   sloCfg
+		stale []uint64
+	)
+	iter := w.slos.Iterate()
+	for iter.Next(&cgID, &cfg) {
+		if cfg.Flags&flagWatcher != 0 && !owned[cgID] {
+			stale = append(stale, cgID)
+		}
 	}
-	importance, err := strconv.ParseUint(importStr, 10, 32)
-	if err != nil && hasImportance {
-		return fmt.Errorf("invalid importance annotation %q: %w", importStr, err)
+	errs := []error{iter.Err()}
+
+	for _, id := range stale {
+		errs = append(errs, w.deleteEntry(id))
+	}
+	return errors.Join(errs...)
+}
+
+func (w *watcher) reconcileAndLog(pod *corev1.Pod) {
+	if err := w.reconcile(pod); err != nil {
+		log.Printf("Reconcile failed for pod %s/%s: %v", pod.Namespace, pod.Name, err)
+	}
+}
+
+func (w *watcher) reconcile(pod *corev1.Pod) error {
+	finished := pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed
+	_, hasBudget := pod.Annotations[AnnotationBudget]
+	_, hasImportance := pod.Annotations[AnnotationImportance]
+	if finished || (!hasBudget && !hasImportance) {
+		return w.remove(pod.UID)
 	}
 
-	if budgetMs == 0 {
-		budgetMs = 100 // Default 100ms
-	}
-	if importance == 0 {
-		importance = 50 // Default 50
+	cfg, err := parseSLO(pod.Annotations)
+	if err != nil {
+		// Fall back to the default SLO rather than keep an outdated one
+		return errors.Join(err, w.remove(pod.UID))
 	}
 
 	cgID, err := resolvePodCgroupID(pod)
@@ -135,67 +248,116 @@ func reconcilePod(pod *corev1.Pod, m *ebpf.Map) error {
 		return fmt.Errorf("resolve cgroup id: %w", err)
 	}
 
-	cfg := sloCfg{
-		BudgetNs:   budgetMs * 1_000_000,
-		Importance: uint32(importance),
-		Flags:      0,
+	prev, existed := w.applied[pod.UID]
+	if existed && prev.cgID != cgID {
+		if err := w.remove(pod.UID); err != nil {
+			return err
+		}
 	}
-
-	if err := m.Update(cgID, cfg, ebpf.UpdateAny); err != nil {
+	if err := w.slos.Update(cgID, cfg, ebpf.UpdateAny); err != nil {
 		return fmt.Errorf("map update: %w", err)
 	}
 
-	log.Printf("Updated SLO for pod %s/%s (cgID=%d): budget=%dms, importance=%d",
-		pod.Namespace, pod.Name, cgID, budgetMs, importance)
+	next := appliedSLO{cgID: cgID, cfg: cfg}
+	w.applied[pod.UID] = next
+	if !existed || prev != next {
+		log.Printf("Updated SLO for pod %s/%s (cgID=%d): budget=%dms, importance=%d",
+			pod.Namespace, pod.Name, cgID, cfg.BudgetNs/1_000_000, cfg.Importance)
+	}
 	return nil
 }
 
-func removePodSLO(pod *corev1.Pod, m *ebpf.Map) error {
-	cgID, err := resolvePodCgroupID(pod)
-	if err != nil {
-		// If we can't resolve, there's nothing to delete safely
+func (w *watcher) remove(uid types.UID) error {
+	a, ok := w.applied[uid]
+	if !ok {
+		return nil
+	}
+	if err := w.deleteEntry(a.cgID); err != nil {
 		return err
 	}
-	if err := m.Delete(cgID); err != nil && !os.IsNotExist(err) {
-		return fmt.Errorf("map delete: %w", err)
-	}
-	log.Printf("Removed SLO for pod %s/%s (cgID=%d)", pod.Namespace, pod.Name, cgID)
+	delete(w.applied, uid)
+	log.Printf("Removed SLO for pod UID %s (cgID=%d)", uid, a.cgID)
 	return nil
 }
 
-// resolvePodCgroupID finds the 64-bit kernel cgroup ID for a given pod.
-// It constructs the cgroup path based on Pod UID and QOS class, then
-// uses name_to_handle_at to get the inode-based ID.
-func resolvePodCgroupID(pod *corev1.Pod) (uint64, error) {
-	uid := strings.ReplaceAll(string(pod.UID), "-", "_")
-	qos := strings.ToLower(string(pod.Status.QOSClass))
-
-	// Construct the path (Standard for cgroupv2/systemd)
-	// Example: /sys/fs/cgroup/kubepods.slice/kubepods-burstable.slice/kubepods-burstable-pod<UID>.slice
-	basePath := "/sys/fs/cgroup/kubepods.slice"
-	qosPath := fmt.Sprintf("kubepods-%s.slice", qos)
-	podPath := fmt.Sprintf("kubepods-%s-pod%s.slice", qos, uid)
-
-	fullPath := filepath.Join(basePath, qosPath, podPath)
-
-	// Check if path exists
-	if _, err := os.Stat(fullPath); os.IsNotExist(err) {
-		// Fallback for older K8s/different runtimes
-		fullPath = filepath.Join(basePath, podPath)
+func (w *watcher) deleteEntry(cgID uint64) error {
+	if err := w.slos.Delete(cgID); err != nil && !errors.Is(err, ebpf.ErrKeyNotExist) {
+		return fmt.Errorf("map delete: %w", err)
 	}
+	return nil
+}
 
-	// Use name_to_handle_at to get the file handle (contains cgroup ID)
-	fh, _, err := unix.NameToHandleAt(unix.AT_FDCWD, fullPath, 0)
+func parseSLO(annotations map[string]string) (sloCfg, error) {
+	budgetMs, err := parseAnnotation(annotations, AnnotationBudget, defaultBudgetMs, minBudgetMs, maxBudgetMs)
 	if err != nil {
-		return 0, fmt.Errorf("failed to get handle for %s: %v", fullPath, err)
+		return sloCfg{}, err
+	}
+	importance, err := parseAnnotation(annotations, AnnotationImportance, defaultImportance, minImportance, maxImportance)
+	if err != nil {
+		return sloCfg{}, err
+	}
+	return sloCfg{
+		BudgetNs:   budgetMs * 1_000_000,
+		Importance: uint32(importance),
+		Flags:      flagWatcher,
+	}, nil
+}
+
+func parseAnnotation(annotations map[string]string, name string, def, min, max uint64) (uint64, error) {
+	s, ok := annotations[name]
+	if !ok {
+		return def, nil
+	}
+	v, err := strconv.ParseUint(s, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid %s annotation %q: %w", name, s, err)
+	}
+	if v < min || v > max {
+		return 0, fmt.Errorf("invalid %s annotation %q: must be %d-%d", name, s, min, max)
+	}
+	return v, nil
+}
+
+// podCgroupPaths lists where a pod's cgroup can be, for the systemd and then
+// the cgroupfs driver. Guaranteed pods sit directly under kubepods, without a
+// QoS level.
+func podCgroupPaths(uid types.UID, qos corev1.PodQOSClass) []string {
+	raw := string(uid)
+	escaped := strings.ReplaceAll(raw, "-", "_")
+
+	if qos == corev1.PodQOSGuaranteed {
+		return []string{
+			filepath.Join(CgroupRoot, "kubepods.slice", fmt.Sprintf("kubepods-pod%s.slice", escaped)),
+			filepath.Join(CgroupRoot, "kubepods", "pod"+raw),
+		}
 	}
 
-	// The first 8 bytes of the handle's data for cgroupv2 is the 64-bit ID
-	handleBytes := fh.Bytes()
-	if len(handleBytes) < 8 {
-		return 0, fmt.Errorf("handle too small for ID: %d", len(handleBytes))
+	class := strings.ToLower(string(qos))
+	return []string{
+		filepath.Join(CgroupRoot, "kubepods.slice",
+			fmt.Sprintf("kubepods-%s.slice", class),
+			fmt.Sprintf("kubepods-%s-pod%s.slice", class, escaped)),
+		filepath.Join(CgroupRoot, "kubepods", class, "pod"+raw),
 	}
+}
 
-	cgID := binary.LittleEndian.Uint64(handleBytes[:8])
-	return cgID, nil
+// resolvePodCgroupID finds the 64-bit kernel cgroup ID for a given pod. The
+// scheduler applies it to the container cgroups below.
+func resolvePodCgroupID(pod *corev1.Pod) (uint64, error) {
+	var errs []error
+	for _, path := range podCgroupPaths(pod.UID, pod.Status.QOSClass) {
+		fh, _, err := unix.NameToHandleAt(unix.AT_FDCWD, path, 0)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("get handle for %s: %w", path, err))
+			continue
+		}
+
+		// The first 8 bytes of the handle's data for cgroupv2 is the 64-bit ID
+		handleBytes := fh.Bytes()
+		if len(handleBytes) < 8 {
+			return 0, fmt.Errorf("handle for %s too small for ID: %d", path, len(handleBytes))
+		}
+		return binary.LittleEndian.Uint64(handleBytes[:8]), nil
+	}
+	return 0, errors.Join(errs...)
 }

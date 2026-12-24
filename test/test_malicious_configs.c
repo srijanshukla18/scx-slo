@@ -10,27 +10,19 @@
 #include <string.h>
 #include <limits.h>
 #include "../include/scx_slo.h"
+#include "../include/scx_slo_logic.h"
+#include "../src/config_parse.h"
 
-/* Validation functions (should match BPF implementation) */
-static int validate_slo_cfg_budget(uint64_t budget_ns)
+static int validate_budget(uint64_t budget_ns)
 {
-	if (budget_ns == 0 || budget_ns < MIN_BUDGET_NS || budget_ns > MAX_BUDGET_NS)
-		return -1;
-	return 0;
+	struct slo_cfg cfg = { .budget_ns = budget_ns, .importance = DEFAULT_IMPORTANCE };
+	return slo_validate_cfg(&cfg);
 }
 
-static int validate_slo_cfg_importance(uint32_t importance)
+static int validate_importance(uint32_t importance)
 {
-	if (importance < MIN_IMPORTANCE || importance > MAX_IMPORTANCE)
-		return -1;
-	return 0;
-}
-
-static uint64_t get_safe_budget_with_validation(uint64_t requested_budget)
-{
-	if (validate_slo_cfg_budget(requested_budget) != 0)
-		return DEFAULT_BUDGET_NS;
-	return requested_budget;
+	struct slo_cfg cfg = { .budget_ns = DEFAULT_BUDGET_NS, .importance = importance };
+	return slo_validate_cfg(&cfg);
 }
 
 /* Test malicious budget values */
@@ -52,10 +44,8 @@ static void test_malicious_budget_values(void)
 	};
 	
 	for (int i = 0; i < sizeof(attack_budgets) / sizeof(attack_budgets[0]); i++) {
-		uint64_t safe_budget = get_safe_budget_with_validation(attack_budgets[i].malicious_budget);
-		
-		/* All malicious budgets should be sanitized to default */
-		assert(safe_budget == DEFAULT_BUDGET_NS);
+		/* All malicious budgets should be rejected */
+		assert(validate_budget(attack_budgets[i].malicious_budget) == -1);
 		printf("✓ Blocked: %s\n", attack_budgets[i].description);
 	}
 	
@@ -79,7 +69,7 @@ static void test_malicious_importance_values(void)
 	};
 	
 	for (int i = 0; i < sizeof(attack_importance) / sizeof(attack_importance[0]); i++) {
-		int result = validate_slo_cfg_importance(attack_importance[i].malicious_importance);
+		int result = validate_importance(attack_importance[i].malicious_importance);
 		
 		/* All malicious importance values should be rejected */
 		assert(result == -1);
@@ -89,27 +79,9 @@ static void test_malicious_importance_values(void)
 	printf("✓ All malicious importance attacks blocked\n");
 }
 
-/* Rate limiting simulation state */
-static uint64_t rl_event_count = 0;
-static uint64_t rl_window_start = 0;
-
-/* Simulate rate limit check function - uses constants from scx_slo.h */
-static int simulate_rate_limit_check(uint64_t now)
-{
-	/* Reset window if needed */
-	if (now - rl_window_start > RATE_LIMIT_WINDOW_NS) {
-		rl_window_start = now;
-		rl_event_count = 0;
-	}
-
-	/* Check if over limit */
-	if (rl_event_count >= MAX_EVENTS_PER_SEC)
-		return 1;
-
-	/* Increment counter */
-	rl_event_count++;
-	return 0;
-}
+/* Rate limiter state, as held in the rate_limit_state map */
+static __u64 rl_event_count = 0;
+static __u64 rl_window_start = 0;
 
 /* Test rate limiting simulation */
 static void test_rate_limiting_simulation(void)
@@ -124,16 +96,16 @@ static void test_rate_limiting_simulation(void)
 
 	/* Should allow first 1000 events */
 	for (int i = 0; i < 1000; i++) {
-		assert(!simulate_rate_limit_check(current_time));
+		assert(!slo_rate_limited(&rl_event_count, &rl_window_start, current_time));
 	}
 
 	/* Should start rate limiting after 1000 events */
-	assert(simulate_rate_limit_check(current_time));
-	assert(simulate_rate_limit_check(current_time));
+	assert(slo_rate_limited(&rl_event_count, &rl_window_start, current_time));
+	assert(slo_rate_limited(&rl_event_count, &rl_window_start, current_time));
 
 	/* Should reset after window expires */
 	current_time += 1000000001ULL;  /* 1 second + 1 ns */
-	assert(!simulate_rate_limit_check(current_time));  /* Should allow again */
+	assert(!slo_rate_limited(&rl_event_count, &rl_window_start, current_time));  /* Should allow again */
 
 	printf("✓ Rate limiting simulation working correctly\n");
 }
@@ -147,18 +119,16 @@ static void test_dos_attack_scenarios(void)
 	printf("  Testing deadline miss spam attack...\n");
 	uint64_t base_time = 1000000000ULL;
 	
-	/* Simulate 10000 rapid deadline misses */
+	/* 10000 deadline misses within one window */
+	int allowed = 0;
+	rl_event_count = 0;
+	rl_window_start = base_time;
 	for (int i = 0; i < 10000; i++) {
-		uint64_t deadline = base_time + (i * 1000);  /* Very short deadlines */
-		uint64_t current_time = deadline + 1000000;  /* Always miss by 1ms */
-		
-		/* In real system, rate limiting would kick in */
-		if (i >= 1000) {
-			/* After 1000 events, should be rate limited */
-			/* This simulates the rate limiting preventing spam */
-		}
+		if (!slo_rate_limited(&rl_event_count, &rl_window_start, base_time + i))
+			allowed++;
 	}
-	printf("  ✓ Deadline miss spam would be rate limited\n");
+	assert(allowed == MAX_EVENTS_PER_SEC);
+	printf("  ✓ Deadline miss spam rate limited\n");
 	
 	/* Scenario 2: Cgroup ID collision attack */
 	printf("  Testing cgroup ID collision attack...\n");
@@ -223,9 +193,8 @@ static void test_config_file_attacks(void)
 	} malicious_configs[] = {
 		{"/../../../../etc/passwd 1 50", "Path traversal attack"},
 		{"/../../../root/.ssh 1 50", "SSH key access attempt"},
-		{"/proc/self/mem 1 50", "Memory access attempt"},
-		{"/dev/kmem 1 50", "Kernel memory access"},
-		{"very_long_path_" "a" "a" "a" /* ... repeat many times */ "a 1 50", "Buffer overflow attempt"},
+		{"relative/path 1 50", "Relative path"},
+		{"/path;rm 1 50", "Shell metacharacter in path"},
 		{"/normal/path 0 50", "Zero budget attack via config"},
 		{"/normal/path 1000000 50", "Huge budget attack"},
 		{"/normal/path 100 999", "Invalid importance attack"},
@@ -234,9 +203,19 @@ static void test_config_file_attacks(void)
 	};
 	
 	for (int i = 0; i < sizeof(malicious_configs) / sizeof(malicious_configs[0]); i++) {
-		/* Each of these should be caught by input validation */
-		printf("  ✓ Would block: %s\n", malicious_configs[i].attack_description);
+		struct slo_config_entry entry;
+		int accepted = parse_config_line(malicious_configs[i].config_line, &entry) == 0 &&
+			       validate_config_entry(&entry) == 0;
+		assert(!accepted);
+		printf("  ✓ Blocked: %s\n", malicious_configs[i].attack_description);
 	}
+	
+	/* A path too long to fit under the cgroup root */
+	struct slo_config_entry long_entry = { .budget_ms = 1, .importance = 50 };
+	memset(long_entry.cgroup_path, 'a', sizeof(long_entry.cgroup_path) - 1);
+	long_entry.cgroup_path[0] = '/';
+	assert(validate_config_entry(&long_entry) == -1);
+	printf("  ✓ Blocked: Overlong path\n");
 	
 	printf("✓ Configuration file attacks prevented by validation\n");
 }

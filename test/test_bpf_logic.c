@@ -1,10 +1,10 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * Unit tests for BPF scheduler logic simulation
- * Tests conceptual correctness of scx_slo.bpf.c algorithms
+ * Unit tests for BPF scheduler logic
  *
- * Note: These tests simulate BPF logic in userspace since BPF programs
- * cannot be directly unit tested without kernel context.
+ * The pure logic comes from scx_slo_logic.h, which scx_slo.bpf.c also uses.
+ * Anything that needs kernel helpers or maps (cgroup ancestor lookup, choosing
+ * a CPU to preempt) is not covered here.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -13,6 +13,7 @@
 #include <string.h>
 #include <limits.h>
 #include "../include/scx_slo.h"
+#include "../include/scx_slo_logic.h"
 
 /* Test constants matching BPF code */
 #define NSEC_PER_MSEC 1000000ULL
@@ -22,22 +23,6 @@
 #define MAX_CGROUPS 10000
 #define MAX_TASKS 100000
 #define RINGBUF_SIZE (1 << 20)  /* 1MB */
-#define STATS_MAP_ENTRIES 2
-
-/* Simulation of validate_slo_cfg from BPF */
-static int validate_slo_cfg(struct slo_cfg *cfg)
-{
-	if (!cfg)
-		return -1;
-
-	if (cfg->budget_ns == 0 || cfg->budget_ns < MIN_BUDGET_NS || cfg->budget_ns > MAX_BUDGET_NS)
-		return -1;
-
-	if (cfg->importance < MIN_IMPORTANCE || cfg->importance > MAX_IMPORTANCE)
-		return -1;
-
-	return 0;
-}
 
 /* Simulation of get_safe_budget from BPF */
 static uint64_t get_safe_budget(struct slo_cfg *cfg)
@@ -45,7 +30,7 @@ static uint64_t get_safe_budget(struct slo_cfg *cfg)
 	if (!cfg)
 		return DEFAULT_BUDGET_NS;
 
-	if (validate_slo_cfg(cfg) != 0)
+	if (slo_validate_cfg(cfg) != 0)
 		return DEFAULT_BUDGET_NS;
 
 	return cfg->budget_ns;
@@ -59,53 +44,53 @@ static void test_validate_slo_cfg(void)
 	struct slo_cfg cfg;
 
 	/* Test NULL config */
-	assert(validate_slo_cfg(NULL) == -1);
+	assert(slo_validate_cfg(NULL) == -1);
 	printf("  NULL config: rejected\n");
 
 	/* Test zero budget */
 	cfg.budget_ns = 0;
 	cfg.importance = 50;
 	cfg.flags = 0;
-	assert(validate_slo_cfg(&cfg) == -1);
+	assert(slo_validate_cfg(&cfg) == -1);
 	printf("  Zero budget: rejected\n");
 
 	/* Test below minimum budget */
 	cfg.budget_ns = MIN_BUDGET_NS - 1;
-	assert(validate_slo_cfg(&cfg) == -1);
+	assert(slo_validate_cfg(&cfg) == -1);
 	printf("  Below min budget: rejected\n");
 
 	/* Test above maximum budget */
 	cfg.budget_ns = MAX_BUDGET_NS + 1;
-	assert(validate_slo_cfg(&cfg) == -1);
+	assert(slo_validate_cfg(&cfg) == -1);
 	printf("  Above max budget: rejected\n");
 
 	/* Test below minimum importance */
 	cfg.budget_ns = DEFAULT_BUDGET_NS;
 	cfg.importance = MIN_IMPORTANCE - 1;
-	assert(validate_slo_cfg(&cfg) == -1);
+	assert(slo_validate_cfg(&cfg) == -1);
 	printf("  Below min importance: rejected\n");
 
 	/* Test above maximum importance */
 	cfg.importance = MAX_IMPORTANCE + 1;
-	assert(validate_slo_cfg(&cfg) == -1);
+	assert(slo_validate_cfg(&cfg) == -1);
 	printf("  Above max importance: rejected\n");
 
 	/* Test valid configuration */
 	cfg.budget_ns = DEFAULT_BUDGET_NS;
 	cfg.importance = 50;
 	cfg.flags = 0;
-	assert(validate_slo_cfg(&cfg) == 0);
+	assert(slo_validate_cfg(&cfg) == 0);
 	printf("  Valid config: accepted\n");
 
 	/* Test boundary values */
 	cfg.budget_ns = MIN_BUDGET_NS;
 	cfg.importance = MIN_IMPORTANCE;
-	assert(validate_slo_cfg(&cfg) == 0);
+	assert(slo_validate_cfg(&cfg) == 0);
 	printf("  Minimum valid values: accepted\n");
 
 	cfg.budget_ns = MAX_BUDGET_NS;
 	cfg.importance = MAX_IMPORTANCE;
-	assert(validate_slo_cfg(&cfg) == 0);
+	assert(slo_validate_cfg(&cfg) == 0);
 	printf("  Maximum valid values: accepted\n");
 
 	printf("OK validate_slo_cfg tests passed\n");
@@ -138,23 +123,9 @@ static void test_get_safe_budget(void)
 	printf("OK get_safe_budget tests passed\n");
 }
 
-/* Simulation of rate limiting logic from BPF */
-static uint64_t rl_event_count = 0;
-static uint64_t rl_window_start = 0;
-
-static int is_rate_limited(uint64_t now)
-{
-	if (now - rl_window_start > RATE_LIMIT_WINDOW_NS) {
-		rl_window_start = now;
-		rl_event_count = 0;
-	}
-
-	if (rl_event_count >= MAX_EVENTS_PER_SEC)
-		return 1;
-
-	rl_event_count++;
-	return 0;
-}
+/* Rate limiter state, as held in the rate_limit_state map */
+static __u64 rl_event_count = 0;
+static __u64 rl_window_start = 0;
 
 /* Test rate limiting simulation */
 static void test_rate_limiting(void)
@@ -169,32 +140,20 @@ static void test_rate_limiting(void)
 
 	/* Should allow up to MAX_EVENTS_PER_SEC */
 	for (uint64_t i = 0; i < MAX_EVENTS_PER_SEC; i++) {
-		assert(is_rate_limited(now) == 0);
+		assert(slo_rate_limited(&rl_event_count, &rl_window_start, now) == 0);
 	}
 	printf("  Allowed %d events in window\n", MAX_EVENTS_PER_SEC);
 
 	/* Next event should be rate limited */
-	assert(is_rate_limited(now) == 1);
+	assert(slo_rate_limited(&rl_event_count, &rl_window_start, now) == 1);
 	printf("  Event %d rate limited\n", MAX_EVENTS_PER_SEC + 1);
 
 	/* After window passes, should reset */
 	now += RATE_LIMIT_WINDOW_NS + 1;
-	assert(is_rate_limited(now) == 0);
+	assert(slo_rate_limited(&rl_event_count, &rl_window_start, now) == 0);
 	printf("  Window reset: event allowed again\n");
 
 	printf("OK Rate limiting tests passed\n");
-}
-
-/* Simulation of deadline calculation from enqueue */
-static uint64_t calculate_deadline(uint64_t enqueue_time, uint64_t budget_ns)
-{
-	return enqueue_time + budget_ns;
-}
-
-/* Simulation of deadline miss detection from stopping */
-static int detect_deadline_miss(uint64_t current_time, uint64_t deadline)
-{
-	return current_time > deadline;
 }
 
 /* Test deadline calculation logic */
@@ -205,7 +164,7 @@ static void test_deadline_calculation_logic(void)
 	/* Test basic calculation */
 	uint64_t enqueue_time = NSEC_PER_SEC;
 	uint64_t budget = 100 * NSEC_PER_MSEC;
-	uint64_t deadline = calculate_deadline(enqueue_time, budget);
+	uint64_t deadline = slo_deadline(enqueue_time, budget);
 
 	assert(deadline == enqueue_time + budget);
 	printf("  Basic calculation: enqueue + budget = deadline\n");
@@ -220,7 +179,7 @@ static void test_deadline_calculation_logic(void)
 	};
 
 	for (size_t i = 0; i < sizeof(budgets) / sizeof(budgets[0]); i++) {
-		deadline = calculate_deadline(enqueue_time, budgets[i]);
+		deadline = slo_deadline(enqueue_time, budgets[i]);
 		assert(deadline == enqueue_time + budgets[i]);
 		printf("  Budget %llu ns: deadline correct\n", budgets[i]);
 	}
@@ -236,37 +195,29 @@ static void test_deadline_miss_detection_logic(void)
 	uint64_t deadline = NSEC_PER_SEC + DEFAULT_BUDGET_NS;
 
 	/* Before deadline: no miss */
-	assert(detect_deadline_miss(deadline - 1, deadline) == 0);
+	assert(slo_deadline_missed(deadline - 1, deadline) == 0);
 	printf("  time < deadline: no miss\n");
 
 	/* At deadline: no miss (boundary) */
-	assert(detect_deadline_miss(deadline, deadline) == 0);
+	assert(slo_deadline_missed(deadline, deadline) == 0);
 	printf("  time == deadline: no miss (boundary)\n");
 
 	/* After deadline: miss */
-	assert(detect_deadline_miss(deadline + 1, deadline) == 1);
+	assert(slo_deadline_missed(deadline + 1, deadline) == 1);
 	printf("  time > deadline: miss detected\n");
 
 	/* Significant miss */
-	assert(detect_deadline_miss(deadline + 50 * NSEC_PER_MSEC, deadline) == 1);
+	assert(slo_deadline_missed(deadline + 50 * NSEC_PER_MSEC, deadline) == 1);
 	printf("  time >> deadline: significant miss detected\n");
 
 	printf("OK Deadline miss detection tests passed\n");
 }
 
-/* Simulation of task context management */
-struct test_task_ctx {
-	uint64_t deadline;
-	uint64_t start_time;
-	uint64_t budget_ns;
-	uint32_t valid;
-};
-
 static void test_task_context_lifecycle(void)
 {
 	printf("Testing task context lifecycle...\n");
 
-	struct test_task_ctx ctx;
+	struct slo_task_ctx ctx;
 
 	/* Initial state (uninitialized) */
 	memset(&ctx, 0, sizeof(ctx));
@@ -293,7 +244,7 @@ static void test_task_context_lifecycle(void)
 
 	/* Stopping without miss */
 	uint64_t stop_time = enqueue_time + 50 * NSEC_PER_MSEC;  /* 50ms total */
-	assert(!detect_deadline_miss(stop_time, ctx.deadline));
+	assert(!slo_deadline_missed(stop_time, ctx.deadline));
 	printf("  Stopping at %llu: no miss (deadline=%llu)\n", stop_time, ctx.deadline);
 
 	/* Context cleanup when task stops (not runnable) */
@@ -425,7 +376,7 @@ static void test_enqueue_fallback(void)
 	printf("Testing enqueue fallback behavior...\n");
 
 	/* Simulation: what happens when task context creation fails */
-	struct test_task_ctx *ctx = NULL;  /* Simulated failure */
+	struct slo_task_ctx *ctx = NULL;  /* Simulated failure */
 
 	if (!ctx) {
 		/* Should use default scheduling without context */
@@ -436,7 +387,7 @@ static void test_enqueue_fallback(void)
 	}
 
 	/* Normal case: context exists */
-	struct test_task_ctx real_ctx;
+	struct slo_task_ctx real_ctx;
 	memset(&real_ctx, 0, sizeof(real_ctx));
 	ctx = &real_ctx;
 
@@ -447,6 +398,58 @@ static void test_enqueue_fallback(void)
 	}
 
 	printf("OK Enqueue fallback behavior verified\n");
+}
+
+/* Test which deadline a running task is judged by for preemption */
+static void test_running_deadline(void)
+{
+	printf("Testing running deadline...\n");
+
+	const uint64_t slice = 20 * NSEC_PER_MSEC;
+	uint64_t since = 10 * NSEC_PER_SEC;
+	struct slo_cpu_state cs = {
+		.running_deadline = since + 5 * NSEC_PER_MSEC,
+		.running_budget = 51 * NSEC_PER_MSEC,
+		.running_since = since,
+	};
+
+	/* Within its slice, the enqueue-time deadline stands */
+	assert(slo_running_deadline(&cs, since, slice) == cs.running_deadline);
+	assert(slo_running_deadline(&cs, since + slice - 1, slice) == cs.running_deadline);
+	printf("  Within slice: stored deadline\n");
+
+	/* After a full slice, a CPU hog's stale deadline must not shield it */
+	uint64_t now = since + 60 * NSEC_PER_SEC;
+	assert(slo_running_deadline(&cs, now, slice) == now + cs.running_budget);
+	printf("  Past slice: refreshed deadline\n");
+
+	/* A start time just ahead of now (read on another CPU) is not a full slice */
+	assert(slo_running_deadline(&cs, since - 1, slice) == cs.running_deadline);
+	printf("  Start time ahead of now: stored deadline\n");
+
+	printf("OK Running deadline verified\n");
+}
+
+/* Test when a preempted task keeps its place in the queue */
+static void test_keep_deadline(void)
+{
+	printf("Testing deadline retention after preemption...\n");
+
+	const uint64_t slice = 20 * NSEC_PER_MSEC;
+
+	assert(slo_keep_deadline(1, 1, slice - 1, slice));
+	printf("  Preempted early: kept\n");
+
+	assert(!slo_keep_deadline(1, 1, slice, slice));
+	printf("  Preempted after a full slice: recomputed\n");
+
+	assert(!slo_keep_deadline(1, 0, slice / 2, slice));
+	printf("  Not preempted: recomputed\n");
+
+	assert(!slo_keep_deadline(0, 1, slice / 2, slice));
+	printf("  Went to sleep: recomputed\n");
+
+	printf("OK Deadline retention verified\n");
 }
 
 /* Test map limit enforcement */
@@ -463,8 +466,8 @@ static void test_map_limits(void)
 	assert(RINGBUF_SIZE == (1 << 20));
 	printf("  RINGBUF_SIZE: %d bytes (1MB)\n", RINGBUF_SIZE);
 
-	assert(STATS_MAP_ENTRIES == 2);
-	printf("  STATS_MAP_ENTRIES: %d\n", STATS_MAP_ENTRIES);
+	assert(SLO_NR_STATS == 4);
+	printf("  SLO_NR_STATS: %d\n", SLO_NR_STATS);
 
 	/* Verify reasonable sizing */
 	assert(MAX_CGROUPS > 0 && MAX_CGROUPS <= 1000000);
@@ -513,6 +516,8 @@ int main(void)
 	test_stats_increment();
 	test_cpu_selection_logic();
 	test_enqueue_fallback();
+	test_running_deadline();
+	test_keep_deadline();
 	test_map_limits();
 	test_deadline_event_packing();
 

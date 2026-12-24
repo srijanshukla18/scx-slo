@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <time.h>
 #include "../include/scx_slo.h"
+#include "../include/scx_slo_logic.h"
 
 /* Test constants */
 #define NSEC_PER_MSEC 1000000ULL
@@ -67,9 +68,7 @@ static struct slo_cfg *lookup_slo_cfg(uint64_t cgroup_id)
 static int update_slo_cfg(uint64_t cgroup_id, struct slo_cfg *cfg)
 {
 	/* Validate config first */
-	if (cfg->budget_ns < MIN_BUDGET_NS || cfg->budget_ns > MAX_BUDGET_NS)
-		return -EINVAL;
-	if (cfg->importance < MIN_IMPORTANCE || cfg->importance > MAX_IMPORTANCE)
+	if (slo_validate_cfg(cfg) != 0)
 		return -EINVAL;
 
 	/* Find existing or empty slot */
@@ -144,15 +143,19 @@ static void sim_enqueue(uint32_t pid, uint64_t cgroup_id, uint64_t now)
 
 	struct slo_cfg *cfg = lookup_slo_cfg(cgroup_id);
 	uint64_t budget = cfg ? cfg->budget_ns : DEFAULT_BUDGET_NS;
+	uint32_t importance = cfg ? cfg->importance : DEFAULT_IMPORTANCE;
 
 	struct slo_task_ctx *ctx = get_task_ctx(pid);
 	if (!ctx) {
 		return;  /* Fallback case */
 	}
 
-	ctx->deadline = now + budget;
+	ctx->effective_budget = slo_effective_budget(budget, importance);
+	ctx->deadline = slo_deadline(now, ctx->effective_budget);
+	ctx->slo_deadline = slo_deadline(now, budget);
 	ctx->budget_ns = budget;
 	ctx->start_time = 0;
+	ctx->missed = 0;
 	ctx->valid = 1;
 }
 
@@ -172,8 +175,10 @@ static void sim_stopping(uint32_t pid, uint64_t cgroup_id, uint64_t now, int run
 		if (task_map[i].in_use && task_map[i].pid == pid) {
 			struct slo_task_ctx *ctx = &task_map[i].ctx;
 
-			if (ctx->valid && now > ctx->deadline) {
-				log_deadline_event(cgroup_id, now - ctx->deadline, now);
+			if (ctx->valid && !ctx->missed &&
+			    slo_deadline_missed(now, ctx->slo_deadline)) {
+				ctx->missed = 1;
+				log_deadline_event(cgroup_id, now - ctx->slo_deadline, now);
 			}
 
 			if (!runnable) {
@@ -212,7 +217,9 @@ static void test_basic_workflow(void)
 	struct slo_task_ctx *ctx = get_task_ctx(pid);
 	assert(ctx != NULL);
 	assert(ctx->valid == 1);
-	assert(ctx->deadline == enqueue_time + 50 * NSEC_PER_MSEC);
+	assert(ctx->slo_deadline == enqueue_time + 50 * NSEC_PER_MSEC);
+	/* Queue position is scaled by importance: 50ms * (101 - 90) / 100 */
+	assert(ctx->deadline == enqueue_time + 5500000ULL);
 	printf("  Step 2: Task enqueued (deadline=%llu)\n", ctx->deadline);
 
 	/* Step 3: Task starts running */
@@ -315,9 +322,14 @@ static void test_multi_task_multi_slo(void)
 		struct slo_task_ctx *ctx = get_task_ctx(pid);
 		assert(ctx != NULL);
 		uint64_t expected_deadline = now + slos[tier].budget_ms * NSEC_PER_MSEC;
-		assert(ctx->deadline == expected_deadline);
-		printf("  Tier %d deadline verified: %llu\n", tier + 1, ctx->deadline);
+		assert(ctx->slo_deadline == expected_deadline);
+		printf("  Tier %d deadline verified: %llu\n", tier + 1, ctx->slo_deadline);
 	}
+
+	/* Critical runs before standard, standard before batch */
+	assert(get_task_ctx(1000)->deadline < get_task_ctx(2000)->deadline);
+	assert(get_task_ctx(2000)->deadline < get_task_ctx(3000)->deadline);
+	printf("  Tiers ordered by importance-scaled deadline\n");
 
 	printf("OK Multi-task multi-SLO test passed\n");
 }
@@ -338,7 +350,8 @@ static void test_default_budget_fallback(void)
 	struct slo_task_ctx *ctx = get_task_ctx(pid);
 	assert(ctx != NULL);
 	assert(ctx->budget_ns == DEFAULT_BUDGET_NS);
-	assert(ctx->deadline == now + DEFAULT_BUDGET_NS);
+	assert(ctx->slo_deadline == now + DEFAULT_BUDGET_NS);
+	assert(ctx->deadline == now + 51 * NSEC_PER_MSEC);
 
 	printf("  Task with unknown cgroup got default budget: %llu ns\n",
 	       ctx->budget_ns);
@@ -389,6 +402,12 @@ static void test_task_lifecycle_cycles(void)
 	ctx = get_task_ctx(pid);
 	assert(ctx->valid == 1);
 	printf("  Cycle 3: Task preempted, context preserved\n");
+
+	/* A task past its deadline is counted once, however often it stops */
+	sim_stopping(pid, cgroup_id, now + 150 * NSEC_PER_MSEC, 1);
+	sim_stopping(pid, cgroup_id, now + 160 * NSEC_PER_MSEC, 1);
+	assert(event_log_count == 1);
+	printf("  Late task stopped twice, one miss counted\n");
 
 	printf("OK Task lifecycle cycles test passed\n");
 }

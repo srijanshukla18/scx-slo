@@ -67,8 +67,8 @@ spec:
 
       containers:
       - name: scheduler
-        image: ghcr.io/yourorg/scx-slo-loader:v0.1.0
-        imagePullPolicy: IfNotPresent
+        image: ghcr.io/srijanshukla18/scx-slo:latest
+        imagePullPolicy: Always
         args:
         - "-v"
         - "-c"
@@ -107,9 +107,14 @@ spec:
           valueFrom:
             fieldRef:
               fieldPath: spec.nodeName
+        # The agent listens on loopback by default, which Prometheus can't
+        # reach. With hostNetwork this exposes port 8080 on the node.
+        - name: SCX_SLO_HEALTH_ADDR
+          value: "0.0.0.0"
 
       - name: watcher
-        image: ghcr.io/yourorg/scx-slo-loader:v0.1.0
+        image: ghcr.io/srijanshukla18/scx-slo:latest
+        imagePullPolicy: Always
         command: ["/usr/bin/k8s-watcher"]
         securityContext:
           privileged: false
@@ -202,6 +207,7 @@ metadata:
 data:
   # SLO configuration file
   # Format: cgroup_path budget_ms importance
+  # An SLO also applies to the cgroups below it, unless they have their own.
   config: |
     # Default SLO configurations for Kubernetes workloads
     #

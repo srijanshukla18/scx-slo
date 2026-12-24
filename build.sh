@@ -4,9 +4,9 @@
 set -euo pipefail
 
 # Configuration
-IMAGE_REGISTRY="${IMAGE_REGISTRY:-ghcr.io/yourorg}"
-IMAGE_NAME="scx-slo-loader"
-VERSION="${VERSION:-v0.1.0}"
+IMAGE_REGISTRY="${IMAGE_REGISTRY:-ghcr.io/srijanshukla18}"
+IMAGE_NAME="scx-slo"
+VERSION="${VERSION:-latest}"
 FULL_IMAGE="${IMAGE_REGISTRY}/${IMAGE_NAME}:${VERSION}"
 
 # Parse arguments
@@ -31,8 +31,8 @@ for arg in "$@"; do
             echo "  --help        Show this help message"
             echo ""
             echo "Environment variables:"
-            echo "  IMAGE_REGISTRY  Container registry (default: ghcr.io/yourorg)"
-            echo "  VERSION         Image version tag (default: v0.1.0)"
+            echo "  IMAGE_REGISTRY  Container registry (default: ghcr.io/srijanshukla18)"
+            echo "  VERSION         Image version tag (default: latest)"
             exit 0
             ;;
     esac
@@ -57,12 +57,13 @@ echo "Using: ${CONTAINER_CMD}"
 # Build the image
 if [ "$MULTI_ARCH" = true ]; then
     echo "Building multi-architecture image (amd64 + arm64)..."
-    ${CONTAINER_CMD} buildx build \
-        --platform linux/amd64,linux/arm64 \
-        -t "${FULL_IMAGE}" \
-        -f Dockerfile \
-        ${PUSH:+--push} \
-        .
+    BUILDX_ARGS=(--platform linux/amd64,linux/arm64 -t "${FULL_IMAGE}" -f Dockerfile)
+    if [ "$PUSH" = true ]; then
+        BUILDX_ARGS+=(--push)
+    else
+        echo "Not pushing: the result stays in the build cache. Use --push to publish it."
+    fi
+    ${CONTAINER_CMD} buildx build "${BUILDX_ARGS[@]}" .
 else
     echo "Building single-architecture image..."
     ${CONTAINER_CMD} build \
@@ -83,7 +84,7 @@ echo ""
 echo "Image: ${FULL_IMAGE}"
 echo ""
 
-if [ "$PUSH" = false ]; then
+if [ "$PUSH" = false ] && [ "$MULTI_ARCH" = false ]; then
     echo "To push the image:"
     echo "  ${CONTAINER_CMD} push ${FULL_IMAGE}"
     echo ""

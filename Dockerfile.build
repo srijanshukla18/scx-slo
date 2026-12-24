@@ -18,6 +18,7 @@ RUN apt-get update && apt-get install -y \
 # Copy source files
 WORKDIR /build
 COPY src/ ./src/
+COPY include/ ./include/
 COPY Makefile ./
 COPY scx/ ./scx/
 

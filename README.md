@@ -30,8 +30,9 @@ When nodes hit 100% CPU, standard Linux scheduling (CFS) treats every process "f
 ```
 
 1.  **Earliest Deadline First (EDF)**: Tasks are prioritized based on a virtual deadline: `now + (budget_ns * (101 - importance) / 100)`.
-2.  **K8s Native Integration**: A Go-based sidecar (`watcher`) tracks Pods on the node and automatically translates `scx-slo/` annotations into kernel-side configs.
-3.  **Cgroup Resolution**: The watcher dynamically resolves Pod UIDs to 64-bit Kernel Cgroup IDs using `name_to_handle_at()`.
+2.  **Wakeup Preemption**: When a task with an SLO wakes and no CPU is idle, it preempts the running task with the latest deadline instead of waiting for a slice to end.
+3.  **K8s Native Integration**: A Go-based sidecar (`watcher`) tracks Pods on the node and automatically translates `scx-slo/` annotations into kernel-side configs.
+4.  **Cgroup Resolution**: The watcher dynamically resolves Pod UIDs to 64-bit Kernel Cgroup IDs using `name_to_handle_at()`. The scheduler applies a pod's SLO to the container cgroups below it.
 
 ## Container Image
 
@@ -80,8 +81,11 @@ Metrics are exposed on port `8080`:
 curl localhost:8080/metrics | grep scx_slo
 ```
 
--   `scx_slo_deadline_misses`: Total count of tasks exceeding their budget.
--   `scx_slo_dispatch_local`: Total scheduling decisions made.
+-   `scx_slo_deadline_misses_total`: Times a task was still running or waiting past its configured budget. Importance does not affect this count.
+-   `scx_slo_avg_miss_duration_seconds`: Average time past the budget.
+-   `scx_slo_global_dispatches_total`: Tasks placed on the shared queue.
+
+In the DaemonSet the port is open on the node's network so that Prometheus can scrape it. Restrict it with a firewall if your nodes are publicly reachable.
 
 ## Development & Testing
 
